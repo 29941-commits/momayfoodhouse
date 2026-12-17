@@ -2561,7 +2561,42 @@
         });
       }
 
-      // --- 5. Reservation Storage (In-memory + best-effort localStorage) ---
+      // --- Google Sheets (docs.google.com/spreadsheets) Web App URL ---
+      // วาง URL ที่ได้จากการ Deploy Google Apps Script (Web App) ด้านล่าง
+      const GOOGLE_SHEETS_API_URL = 'https://script.google.com/macros/s/AKfycbxCwzhBuDBIShv_BrC7U2KPIvlVxPSHVG8DCSOfr7hiegeO6rxN3lFPx5SOQAvcio87Ww/exec';
+
+      function isCloudEnabled() {
+        return Boolean(
+          GOOGLE_SHEETS_API_URL &&
+          /^https:\/\/script\.google\.com\//.test(GOOGLE_SHEETS_API_URL.trim())
+        );
+      }
+
+      async function postToGoogleSheets(payload) {
+        if (!isCloudEnabled()) return null;
+        const res = await fetch(GOOGLE_SHEETS_API_URL.trim(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return res.json();
+      }
+
+      async function lookupBookingsInGoogleSheets(query) {
+        if (!isCloudEnabled()) return null;
+        const url = `${GOOGLE_SHEETS_API_URL.trim()}?action=lookup&q=${encodeURIComponent(query)}`;
+        const res = await fetch(url, { method: 'GET' });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        return Array.isArray(data.bookings) ? data.bookings : [];
+      }
+
+      // --- 5. Reservation Storage (Google Sheets + localStorage fallback) ---
       const STORAGE_KEY = 'momay_food_house_bookings_v1';
       let bookings = [];
 
@@ -2636,7 +2671,7 @@
         inputEl.classList.toggle('invalid', Boolean(msg));
       }
 
-      reservationForm.addEventListener('submit', (e) => {
+      reservationForm.addEventListener('submit', async (e) => {
         e.preventDefault();
 
         const name = guestNameInput.value.trim();
@@ -2699,6 +2734,25 @@
         saveBookings();
         lastBooking = newBooking;
 
+        const submitBtn = reservationForm.querySelector('button[type="submit"]');
+        const originalBtnText = submitBtn ? submitBtn.textContent : '';
+        if (isCloudEnabled()) {
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'กำลังบันทึกการจอง...';
+          }
+          try {
+            await postToGoogleSheets({ type: 'booking', ...newBooking });
+          } catch (err) {
+            console.warn('Google Sheets booking sync failed:', err);
+          } finally {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = originalBtnText;
+            }
+          }
+        }
+
         confirmSummary.innerHTML = `
           <div class="summary-row"><span>รหัสการจอง</span><span>${newBooking.ref}</span></div>
           <div class="summary-row"><span>ชื่อผู้จอง</span><span>${escapeHtml(newBooking.name)}</span></div>
@@ -2725,7 +2779,7 @@
       const lookupQueryInput = document.getElementById('lookupQuery');
       const lookupResults = document.getElementById('lookupResults');
 
-      function renderLookup(query) {
+      async function renderLookup(query) {
         const q = query.trim();
         if (!q) {
           lookupResults.innerHTML = `
@@ -2738,11 +2792,37 @@
         const qLower = q.toLowerCase();
         const qPhone = normalizePhone(q);
 
-        const matches = bookings.filter(b =>
+        const localMatches = bookings.filter(b =>
           b.name.toLowerCase().includes(qLower) ||
           b.phone.includes(qPhone) ||
           b.ref.toLowerCase() === qLower
         );
+
+        let matches = localMatches;
+
+        if (isCloudEnabled()) {
+          lookupResults.innerHTML = `
+            <div class="empty-state">
+              กำลังค้นหาข้อมูลการจองจากระบบ...
+            </div>`;
+          try {
+            const cloudMatches = await lookupBookingsInGoogleSheets(q);
+            if (Array.isArray(cloudMatches)) {
+              const byRef = new Map();
+              cloudMatches.forEach(item => {
+                if (item && item.ref) byRef.set(item.ref, item);
+              });
+              localMatches.forEach(item => {
+                if (item && item.ref && !byRef.has(item.ref)) {
+                  byRef.set(item.ref, item);
+                }
+              });
+              matches = Array.from(byRef.values());
+            }
+          } catch (err) {
+            console.warn('Google Sheets lookup failed, using local data:', err);
+          }
+        }
 
         if (matches.length === 0) {
           lookupResults.innerHTML = `
@@ -2786,7 +2866,7 @@
       const contactForm = document.getElementById('contactForm');
       const contactFeedback = document.getElementById('contactFeedback');
 
-      contactForm.addEventListener('submit', (e) => {
+      contactForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         const cName = document.getElementById('contactName').value.trim();
         const cPhone = document.getElementById('contactPhone').value.trim();
@@ -2798,6 +2878,35 @@
           contactFeedback.textContent = 'กรุณากรอกชื่อ เบอร์ติดต่อ และข้อความให้ครบถ้วน';
           contactFeedback.classList.add('show');
           return;
+        }
+
+        const contactSubmitBtn = contactForm.querySelector('button[type="submit"]');
+        const originalContactBtnText = contactSubmitBtn ? contactSubmitBtn.textContent : '';
+        if (isCloudEnabled()) {
+          if (contactSubmitBtn) {
+            contactSubmitBtn.disabled = true;
+            contactSubmitBtn.textContent = 'กำลังส่งข้อความ...';
+          }
+          try {
+            await postToGoogleSheets({
+              type: 'contact',
+              name: cName,
+              phone: cPhone,
+              message: cMsg
+            });
+          } catch (err) {
+            console.warn('Google Sheets contact sync failed:', err);
+            contactFeedback.style.background = '#FDE8F0';
+            contactFeedback.style.color = '#9F1F4C';
+            contactFeedback.textContent = 'ไม่สามารถส่งข้อความไปยังระบบฐานข้อมูลได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง';
+            contactFeedback.classList.add('show');
+            return;
+          } finally {
+            if (contactSubmitBtn) {
+              contactSubmitBtn.disabled = false;
+              contactSubmitBtn.textContent = originalContactBtnText;
+            }
+          }
         }
 
         contactFeedback.style.background = 'var(--basil-soft)';
